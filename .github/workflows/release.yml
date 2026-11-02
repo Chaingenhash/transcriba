@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             bundles: appimage
           - os: windows-latest
             bundles: nsis
@@ -54,7 +54,7 @@ jobs:
           node-version: 22
 
       - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           # libvulkan-dev and glslc are for the `vulkan` feature the Linux
@@ -88,7 +88,7 @@ jobs:
         run: npm ci
 
       - name: Build the installer (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         working-directory: app
         # NO_STRIP=1 is required here: linuxdeploy's vendored strip predates the
         # SHT_RELR/.relr.dyn compact-relocation format current binutils emits, so
@@ -136,7 +136,7 @@ jobs:
       # AppImage), so a future path change fails the upload loudly instead of silently
       # attaching nothing.
       - name: Attach the AppImage to the release
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         uses: softprops/action-gh-release@v2
         with:
           files: target/release/bundle/appimage/*.AppImage
