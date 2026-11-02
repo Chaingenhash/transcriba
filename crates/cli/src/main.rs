@@ -16,6 +16,10 @@ struct Args {
     /// Worker threads. Defaults to physical core count minus two.
     #[arg(long)]
     threads: Option<usize>,
+    /// Names, acronyms and terms likely to be spoken, to steer recognition
+    /// (for example "Contoso, SLA, CRM"). Only the first 200 words are used.
+    #[arg(long)]
+    vocabulary: Option<String>,
 }
 
 fn main() {
@@ -51,6 +55,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         language: args.lang.clone(),
         threads,
         model_path,
+        vad_model_path: model_store::vad_model_path()?,
+        vocabulary: args.vocabulary.clone(),
     };
 
     let mut last_pct = -1;
@@ -77,6 +83,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         title,
         duration: audio.duration,
         backend: transcript.backend.to_string(),
+        vocabulary_used: opts
+            .vocabulary
+            .as_deref()
+            .and_then(transcribe::vocabulary_prompt)
+            .is_some(),
     };
 
     let docx_path = output::unique_path(&args.file.with_extension("docx"));
@@ -92,4 +103,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Wrote {}", docx_path.display());
     eprintln!("Wrote {}", pdf_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vocabulary_flag_is_optional_and_passed_through() {
+        let args = Args::try_parse_from(["transcriba", "x.mp3"]).unwrap();
+        assert_eq!(args.vocabulary, None);
+
+        let args = Args::try_parse_from(["transcriba", "x.mp3", "--vocabulary", "Contoso, SLA"])
+            .unwrap();
+        assert_eq!(args.vocabulary.as_deref(), Some("Contoso, SLA"));
+    }
 }

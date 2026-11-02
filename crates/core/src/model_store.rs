@@ -34,6 +34,39 @@ or set TRANSCRIBA_MODEL_PATH to a copy of {MODEL_FILENAME}."
 
 impl std::error::Error for ModelError {}
 
+/// Silero VAD, bundled into the binary rather than downloaded like the speech
+/// model: it is 885KB, so it costs nothing to ship, and voice activity
+/// detection is not optional — without it whisper fills silent stretches with
+/// hallucinated text (a real recording's first four minutes of room noise
+/// became one word repeated forty times per window). Making it a second
+/// download would add a second first-run failure mode on corporate networks
+/// for no saving. whisper.cpp only accepts a file path, hence
+/// [`ensure_vad_model`].
+pub const VAD_MODEL_FILENAME: &str = "ggml-silero-v5.1.2.bin";
+pub static VAD_MODEL_BYTES: &[u8] = include_bytes!("../assets/ggml-silero-v5.1.2.bin");
+
+/// Writes the bundled VAD model into `dir` unless an identical copy is already
+/// there, and returns its path. Compared by length, which is enough to catch
+/// the two realistic failures: a partial write from a crash, and a stale file
+/// from an older release that bundled a different model.
+pub fn ensure_vad_model(dir: &Path) -> Result<PathBuf, ModelError> {
+    let path = dir.join(VAD_MODEL_FILENAME);
+    let up_to_date = std::fs::metadata(&path)
+        .map(|m| m.len() == VAD_MODEL_BYTES.len() as u64)
+        .unwrap_or(false);
+    if !up_to_date {
+        std::fs::create_dir_all(dir).map_err(|e| ModelError::Io(e.to_string()))?;
+        std::fs::write(&path, VAD_MODEL_BYTES).map_err(|e| ModelError::Io(e.to_string()))?;
+    }
+    Ok(path)
+}
+
+/// The bundled VAD model, materialised in the same cache directory as the
+/// speech model.
+pub fn vad_model_path() -> Result<PathBuf, ModelError> {
+    ensure_vad_model(&cache_dir()?)
+}
+
 pub fn cache_dir() -> Result<PathBuf, ModelError> {
     let base = dirs::data_local_dir()
         .ok_or_else(|| ModelError::Io("no local data directory for this user".into()))?;
@@ -176,6 +209,27 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn vad_model_is_written_to_the_given_dir_with_ggml_magic() {
+        let dir = std::env::temp_dir().join("transcriba-tests-vad");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = ensure_vad_model(&dir).expect("writes the bundled VAD model");
+        assert_eq!(path, dir.join(VAD_MODEL_FILENAME));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"lmgg");
+        assert_eq!(bytes.len(), VAD_MODEL_BYTES.len());
+    }
+
+    #[test]
+    fn vad_model_is_rewritten_when_the_cached_copy_is_corrupt() {
+        let dir = std::env::temp_dir().join("transcriba-tests-vad-corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(VAD_MODEL_FILENAME), b"truncated").unwrap();
+        let path = ensure_vad_model(&dir).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), VAD_MODEL_BYTES.len());
     }
 
     #[test]

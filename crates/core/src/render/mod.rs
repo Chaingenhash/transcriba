@@ -7,6 +7,9 @@ pub struct DocumentMeta {
     pub title: String,
     pub duration: f64,
     pub backend: String,
+    /// Whether the user supplied a vocabulary prompt. Named in the header so a
+    /// reviewer knows the names and acronyms were nudged, not recognised cold.
+    pub vocabulary_used: bool,
 }
 
 #[derive(Debug)]
@@ -29,9 +32,38 @@ impl std::error::Error for RenderError {}
 /// Shared disclaimer. Machine output is never presented as verified.
 pub fn subtitle(meta: &DocumentMeta) -> String {
     format!(
-        "Duração {} · transcrição automática ({}) · texto não revisto — \
+        "Duração {} · transcrição automática ({}{}) · texto não revisto — \
 verificar nomes, valores e votações contra o áudio original.",
         crate::reflow::format_timestamp(meta.duration),
         meta.backend,
+        if meta.vocabulary_used {
+            ", com vocabulário fornecido"
+        } else {
+            ""
+        },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(vocabulary_used: bool) -> DocumentMeta {
+        DocumentMeta {
+            title: "t".into(),
+            duration: 61.0,
+            backend: "CPU (2 threads)".into(),
+            vocabulary_used,
+        }
+    }
+
+    #[test]
+    fn subtitle_says_when_a_vocabulary_was_supplied() {
+        assert!(subtitle(&meta(true)).contains("com vocabulário"));
+    }
+
+    #[test]
+    fn subtitle_is_silent_about_vocabulary_when_none_was_supplied() {
+        assert!(!subtitle(&meta(false)).contains("vocabulário"));
+    }
 }

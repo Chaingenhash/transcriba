@@ -134,12 +134,13 @@ pub async fn transcribe_file(
     jobs: State<'_, Jobs>,
     path: String,
     language: String,
+    vocabulary: Option<String>,
     job_id: String,
     progress: Channel<Progress>,
 ) -> Result<Outcome, CommandError> {
     let cancel = jobs.flag(&job_id);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        run(&app, &path, &language, &cancel, &progress)
+        run(&app, &path, &language, vocabulary, &cancel, &progress)
     })
     .await
     .unwrap_or_else(|e| {
@@ -155,6 +156,7 @@ fn run(
     app: &AppHandle,
     path: &str,
     language: &str,
+    vocabulary: Option<String>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: &Channel<Progress>,
 ) -> Result<Outcome, CommandError> {
@@ -196,6 +198,9 @@ fn run(
         language: language.to_string(),
         threads: transcribe::default_threads(),
         model_path,
+        vad_model_path: model_store::vad_model_path()
+            .map_err(|e| CommandError::failed(e.to_string()))?,
+        vocabulary,
     };
     let mut last_pct = i32::MIN;
     let transcript = transcribe::transcribe(
@@ -221,6 +226,11 @@ fn run(
             .unwrap_or_default(),
         duration: audio.duration,
         backend: transcript.backend.to_string(),
+        vocabulary_used: opts
+            .vocabulary
+            .as_deref()
+            .and_then(transcribe::vocabulary_prompt)
+            .is_some(),
     };
 
     let paths = output::unique_path_set(input, &["docx", "pdf"]);

@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+    WhisperVadContextParams, WhisperVadParams,
+};
 
 /// Test-only proof that `abort_if_cancelled` actually got called by whisper.cpp, not just
 /// that the contract it implements (cancel_flag true -> `Cancelled`) holds. Without this,
@@ -23,6 +26,29 @@ pub struct Options {
     pub language: String,
     pub threads: usize,
     pub model_path: PathBuf,
+    /// Silero VAD model, see [`crate::model_store::vad_model_path`].
+    pub vad_model_path: PathBuf,
+    /// Free text of names, acronyms and terms the recording is likely to
+    /// contain, fed to whisper as its initial prompt. See [`vocabulary_prompt`].
+    pub vocabulary: Option<String>,
+}
+
+/// whisper only ever sees the last 224 tokens of the initial prompt, so text
+/// beyond roughly this many words is silently dropped by the model. Capping
+/// here keeps that limit visible (the UI states it) instead of implicit.
+pub const VOCABULARY_MAX_WORDS: usize = 200;
+
+/// Normalises user-supplied vocabulary into the single line whisper expects:
+/// whitespace collapsed, capped at [`VOCABULARY_MAX_WORDS`], `None` when there
+/// is nothing in it so an empty field means "no prompt" rather than a prompt
+/// of nothing.
+pub fn vocabulary_prompt(raw: &str) -> Option<String> {
+    let words: Vec<&str> = raw.split_whitespace().take(VOCABULARY_MAX_WORDS).collect();
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
 }
 
 #[derive(Debug)]
@@ -295,6 +321,93 @@ mod gpu_detect {
     }
 }
 
+/// Where one stretch of speech sits in the original recording and where it
+/// was placed in the audio whisper actually decodes. Seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechSpan {
+    pub original_start: f64,
+    pub filtered_start: f64,
+    pub len: f64,
+}
+
+/// Digital silence inserted between consecutive speech spans in the filtered
+/// audio, so two utterances separated by a long pause are not decoded as one
+/// run-on sentence. Short, because every second here is a second of nothing
+/// whisper still has to encode.
+pub const SPAN_GAP_SECS: f64 = 0.5;
+
+/// Builds the audio whisper decodes from the speech spans VAD found: the spans
+/// concatenated, each followed by [`SPAN_GAP_SECS`] of silence except the last,
+/// along with the table [`to_original_time`] needs to put timestamps back.
+/// `spans` are `(start, end)` in seconds of the original, in order.
+pub fn keep_speech(samples: &[f32], spans: &[(f64, f64)]) -> (Vec<f32>, Vec<SpeechSpan>) {
+    let rate = crate::decode::TARGET_RATE as f64;
+    let to_index = |t: f64| ((t * rate).round() as usize).min(samples.len());
+    let gap = (SPAN_GAP_SECS * rate).round() as usize;
+
+    let mut kept = Vec::new();
+    let mut table = Vec::with_capacity(spans.len());
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        let (from, to) = (to_index(start), to_index(end));
+        if to <= from {
+            continue;
+        }
+        if i > 0 {
+            kept.resize(kept.len() + gap, 0.0);
+        }
+        table.push(SpeechSpan {
+            original_start: start,
+            filtered_start: kept.len() as f64 / rate,
+            len: (to - from) as f64 / rate,
+        });
+        kept.extend_from_slice(&samples[from..to]);
+    }
+    (kept, table)
+}
+
+/// Maps a timestamp from the filtered audio back to the original recording.
+/// A time that falls in an inserted gap maps to the end of the span before
+/// it, and a time past the last span to that span's end, so a cue can never
+/// claim to start during audio that was never decoded.
+pub fn to_original_time(t: f64, spans: &[SpeechSpan]) -> f64 {
+    let mut last_end = 0.0;
+    for span in spans {
+        if t < span.filtered_start {
+            return last_end;
+        }
+        if t <= span.filtered_start + span.len {
+            return span.original_start + (t - span.filtered_start);
+        }
+        last_end = span.original_start + span.len;
+    }
+    last_end
+}
+
+/// Runs Silero VAD over the whole recording and returns the speech spans in
+/// seconds. Done here rather than through `FullParams::enable_vad`, which is
+/// a silent no-op on the path whisper-rs takes: whisper.cpp applies those
+/// params only inside `whisper_full`, and whisper-rs calls
+/// `whisper_full_with_state`, which never looks at them.
+fn speech_spans(opts: &Options, samples: &[f32]) -> Result<Vec<(f64, f64)>, TranscribeError> {
+    let path = opts.vad_model_path.to_str().ok_or_else(|| {
+        TranscribeError::Model(format!(
+            "VAD model path is not valid UTF-8: {}",
+            opts.vad_model_path.display()
+        ))
+    })?;
+    let mut ctx_params = WhisperVadContextParams::default();
+    ctx_params.set_n_threads(opts.threads as i32);
+    let mut vad = WhisperVadContext::new(path, ctx_params)
+        .map_err(|e| TranscribeError::Model(format!("VAD model: {e}")))?;
+    let segments = vad
+        .segments_from_samples(WhisperVadParams::default(), samples)
+        .map_err(|e| TranscribeError::Run(format!("voice activity detection failed: {e}")))?;
+    // whisper reports VAD segment bounds in centiseconds.
+    Ok(segments
+        .map(|seg| (f64::from(seg.start) / 100.0, f64::from(seg.end) / 100.0))
+        .collect())
+}
+
 pub fn transcribe(
     audio: &Audio,
     opts: &Options,
@@ -344,9 +457,44 @@ pub fn transcribe(
         return Err(TranscribeError::NoSpeech);
     }
 
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    // Voice activity detection, so stretches with no speech never reach the
+    // model. whisper does not report "nothing here" for room noise: it
+    // invents text for it, with a repetitive bent — a meeting's first four
+    // minutes of people joining came out as "Obrigado." forty times per
+    // window. `no_context` below does not help, because that loop is inside
+    // one window, not carried between them. Only the speech is decoded; the
+    // cue timestamps are mapped back onto the original afterwards.
+    let spans = speech_spans(opts, &audio.samples)?;
+    if spans.is_empty() {
+        return Err(TranscribeError::NoSpeech);
+    }
+    let (speech, span_table) = keep_speech(&audio.samples, &spans);
+
+    // Beam search over greedy: fewer hallucinated words and steadier proper
+    // nouns, for roughly 1.5x the decode time on a GPU. `patience` is unused by
+    // whisper.cpp; -1.0 is its documented default.
+    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+        beam_size: 5,
+        patience: -1.0,
+    });
     params.set_n_threads(opts.threads as i32);
     params.set_language(Some(&opts.language));
+    // `no_context` is deliberately left at whisper.cpp's default: in this
+    // version it only clears the text history at the start of a `whisper_full`
+    // call, and the rolling context between windows is kept either way, so
+    // toggling it changes nothing (verified: byte-identical output on a
+    // 48-minute file). The hallucination loop it is often recommended for is
+    // handled by VAD above, which is what actually fixed it.
+    //
+    // The vocabulary enters as whisper's initial prompt. whisper.cpp keeps it
+    // in the rolling context, so it steers the first windows strongly and
+    // fades as transcribed text takes its place; `carry_initial_prompt`
+    // would pin it, but whisper-rs 0.16 does not expose that field, and a
+    // measured trial with a patched whisper-rs gained only a handful of
+    // spellings on a 48-minute file while fragmenting the segments more.
+    if let Some(prompt) = opts.vocabulary.as_deref().and_then(vocabulary_prompt) {
+        params.set_initial_prompt(&prompt);
+    }
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);
@@ -407,7 +555,7 @@ pub fn transcribe(
     }
 
     let run_result: Result<(), TranscribeError> = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| state.full(params, &audio.samples));
+        let handle = scope.spawn(|| state.full(params, &speech));
 
         let mut last_reported = -1;
         while !handle.is_finished() {
@@ -460,10 +608,11 @@ pub fn transcribe(
         if text.is_empty() {
             continue;
         }
-        // whisper reports segment timestamps in centiseconds (hundredths of a second).
+        // whisper reports segment timestamps in centiseconds (hundredths of a
+        // second), measured on the speech-only audio it was given.
         cues.push(Cue {
-            start: segment.start_timestamp() as f64 / 100.0,
-            end: segment.end_timestamp() as f64 / 100.0,
+            start: to_original_time(segment.start_timestamp() as f64 / 100.0, &span_table),
+            end: to_original_time(segment.end_timestamp() as f64 / 100.0, &span_table),
             text,
         });
     }
@@ -496,6 +645,28 @@ mod tests {
     use super::*;
     use crate::decode::Audio;
 
+    #[test]
+    fn vocabulary_prompt_is_none_for_empty_or_blank_text() {
+        assert_eq!(vocabulary_prompt(""), None);
+        assert_eq!(vocabulary_prompt("  \n\t "), None);
+    }
+
+    #[test]
+    fn vocabulary_prompt_collapses_whitespace_into_one_line() {
+        assert_eq!(
+            vocabulary_prompt("Contoso,\nSLA,\n\n  CRM ").as_deref(),
+            Some("Contoso, SLA, CRM")
+        );
+    }
+
+    #[test]
+    fn vocabulary_prompt_keeps_at_most_two_hundred_words() {
+        let raw: Vec<String> = (0..250).map(|i| format!("w{i}")).collect();
+        let prompt = vocabulary_prompt(&raw.join(" ")).unwrap();
+        assert_eq!(prompt.split(' ').count(), VOCABULARY_MAX_WORDS);
+        assert!(prompt.ends_with("w199"));
+    }
+
     fn silence(seconds: f64) -> Audio {
         Audio {
             samples: vec![0.0; (seconds * crate::decode::TARGET_RATE as f64) as usize],
@@ -519,30 +690,28 @@ mod tests {
         }
     }
 
-    /// Deterministic noise, loud enough to clear the silence gate. A pure
-    /// tone gets bailed out of almost immediately by whisper's own
-    /// low-information heuristics ("skip entire chunk"), finishing before a
-    /// cancellation request has any chance to land mid-decode; noise keeps
-    /// the decoder busy across many tokens for long enough that a
-    /// mid-run `should_cancel` reliably arrives while `full()` is still
-    /// running, not after it has already returned.
-    fn noise(seconds: f64, amplitude: f32) -> Audio {
-        let n = (seconds * crate::decode::TARGET_RATE as f64) as usize;
-        let mut state: u32 = 0x2545_F491;
-        let samples = (0..n)
-            .map(|_| {
-                // xorshift32
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                let unit = (state as f32) / (u32::MAX as f32); // [0, 1]
-                amplitude * (unit * 2.0 - 1.0)
-            })
-            .collect();
-        Audio {
-            samples,
-            duration: seconds,
-        }
+    /// Eleven seconds of real speech (whisper.cpp's public-domain JFK sample).
+    /// Tones and noise no longer reach whisper at all — VAD rejects them — so
+    /// anything that must exercise the decode itself has to use this.
+    fn speech() -> Audio {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/jfk.wav");
+        crate::decode::decode(&path).expect("jfk.wav fixture decodes")
+    }
+
+    /// `speech()` with `lead` seconds of digital silence in front of it, so
+    /// the speech starts at a known offset in the original timeline.
+    fn speech_after_silence(lead: f64) -> Audio {
+        let mut audio = silence(lead);
+        let voice = speech();
+        audio.samples.extend_from_slice(&voice.samples);
+        audio.duration += voice.duration;
+        audio
+    }
+
+    fn test_vad_model() -> std::path::PathBuf {
+        crate::model_store::ensure_vad_model(&std::env::temp_dir().join("transcriba-tests"))
+            .expect("bundled VAD model can be written to the temp dir")
     }
 
     fn tiny_model_opts() -> Option<Options> {
@@ -575,6 +744,8 @@ mod tests {
             language: "pt".into(),
             threads: 2,
             model_path: path,
+            vad_model_path: test_vad_model(),
+            vocabulary: None,
         })
     }
 
@@ -602,6 +773,8 @@ mod tests {
             language: "pt".into(),
             threads: 1,
             model_path: "/nonexistent-model.bin".into(),
+            vad_model_path: test_vad_model(),
+            vocabulary: None,
         };
         let err = transcribe(&silence(0.5), &opts, &mut |_| {}, &|| false);
         assert!(matches!(err, Err(TranscribeError::Model(_))));
@@ -627,10 +800,9 @@ mod tests {
         // against however long this particular decode happens to take.
         // The second call happens the instant the polling loop first runs,
         // immediately after the worker thread is spawned and while `full()`
-        // is still genuinely in flight (noise input, unlike a pure tone,
-        // keeps ggml-tiny decoding across multiple temperature retries for
-        // over a second, giving ample room for the abort to land before
-        // natural completion).
+        // is still genuinely in flight (eleven seconds of real speech keeps
+        // ggml-tiny busy for well over the first poll, giving ample room for
+        // the abort to land before natural completion).
         let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let call_count_reader = Arc::clone(&call_count);
         let should_cancel = move || call_count_reader.fetch_add(1, Ordering::Relaxed) > 0;
@@ -638,7 +810,7 @@ mod tests {
         // Reset first so a stale count left behind by another test in this process
         // (tests share the same `static`) can't make the assertion below pass for free.
         ABORT_CALLBACK_CALLS.store(0, Ordering::Relaxed);
-        let err = transcribe(&noise(5.0, 0.1), &opts, &mut |_| {}, &should_cancel);
+        let err = transcribe(&speech(), &opts, &mut |_| {}, &should_cancel);
         assert!(matches!(err, Err(TranscribeError::Cancelled)));
         assert!(
             ABORT_CALLBACK_CALLS.load(Ordering::Relaxed) > 0,
@@ -653,6 +825,140 @@ mod tests {
         // 1e-4 threshold, but still clearly a quiet signal, not silence.
         let quiet = tone(0.5, 0.01);
         assert!(!is_digital_silence(&quiet.samples));
+    }
+
+    /// Room noise, not digital silence: a real meeting recording spent its
+    /// first four minutes at about -50 dB while people joined, and whisper
+    /// filled every one of those windows with a hallucinated word repeated
+    /// forty times. Loud enough to pass `is_digital_silence`, so this reaches
+    /// whisper itself, which must report nothing rather than invent speech.
+    fn room_noise(seconds: f64) -> Audio {
+        let n = (seconds * crate::decode::TARGET_RATE as f64) as usize;
+        // Deterministic LCG noise so the test does not depend on a rand crate.
+        let mut state: u32 = 0x9E37_79B9;
+        let samples = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.006
+            })
+            .collect();
+        Audio {
+            samples,
+            duration: seconds,
+        }
+    }
+
+    fn ramp(seconds: f64) -> Vec<f32> {
+        let n = (seconds * crate::decode::TARGET_RATE as f64) as usize;
+        (0..n).map(|i| i as f32).collect()
+    }
+
+    #[test]
+    fn keep_speech_concatenates_spans_with_a_silent_gap_between_them() {
+        let rate = crate::decode::TARGET_RATE as usize;
+        let samples = ramp(1.0);
+        let (kept, spans) = keep_speech(&samples, &[(0.1, 0.2), (0.5, 0.7)]);
+
+        // 0.1s + gap + 0.2s of audio.
+        assert_eq!(
+            kept.len(),
+            ((0.1 + SPAN_GAP_SECS + 0.2) * rate as f64).round() as usize
+        );
+        assert_eq!(&kept[..rate / 10], &samples[rate / 10..rate / 5]);
+        let gap = &kept[rate / 10..rate / 10 + (SPAN_GAP_SECS * rate as f64) as usize];
+        assert!(gap.iter().all(|&x| x == 0.0), "gap must be digital silence");
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].original_start, 0.1);
+        assert_eq!(spans[0].filtered_start, 0.0);
+        assert_eq!(spans[1].original_start, 0.5);
+        assert!((spans[1].filtered_start - (0.1 + SPAN_GAP_SECS)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn keep_speech_of_no_spans_is_empty() {
+        let (kept, spans) = keep_speech(&ramp(1.0), &[]);
+        assert!(kept.is_empty());
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn to_original_time_maps_through_spans_and_clamps_gaps() {
+        let spans = vec![
+            SpeechSpan {
+                original_start: 0.1,
+                filtered_start: 0.0,
+                len: 0.1,
+            },
+            SpeechSpan {
+                original_start: 0.5,
+                filtered_start: 0.1 + SPAN_GAP_SECS,
+                len: 0.2,
+            },
+        ];
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(to_original_time(0.05, &spans), 0.15));
+        assert!(close(
+            to_original_time(0.1 + SPAN_GAP_SECS + 0.05, &spans),
+            0.55
+        ));
+        // Inside the gap: the end of the span before it.
+        assert!(close(
+            to_original_time(0.1 + SPAN_GAP_SECS / 2.0, &spans),
+            0.2
+        ));
+        // Past the end: the end of the last span.
+        assert!(close(to_original_time(99.0, &spans), 0.7));
+    }
+
+    #[test]
+    fn cue_timestamps_refer_to_the_original_recording_not_the_speech_only_audio() {
+        let Some(opts) = tiny_model_opts() else {
+            return;
+        };
+        let opts = Options {
+            language: "en".into(),
+            ..opts
+        };
+        let lead = 5.0;
+        let transcript =
+            transcribe(&speech_after_silence(lead), &opts, &mut |_| {}, &|| false).unwrap();
+        let first = transcript.cues.first().expect("speech produces cues");
+        assert!(
+            first.start >= lead - 0.5,
+            "first cue starts at {:.2}s but the speech only begins at {lead}s: \
+timestamps were not mapped back through the VAD spans",
+            first.start
+        );
+        let text: String = transcript
+            .cues
+            .iter()
+            .map(|c| c.text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("country"), "unexpected transcript: {text}");
+    }
+
+    #[test]
+    fn room_noise_reports_no_speech_instead_of_hallucinating() {
+        let Some(opts) = tiny_model_opts() else {
+            return;
+        };
+        let noise = room_noise(8.0);
+        assert!(
+            !is_digital_silence(&noise.samples),
+            "fixture must reach whisper"
+        );
+        let result = transcribe(&noise, &opts, &mut |_| {}, &|| false);
+        match result {
+            Err(TranscribeError::NoSpeech) => {}
+            Ok(t) => panic!(
+                "hallucinated {} cue(s) from room noise: {:?}",
+                t.cues.len(),
+                t.cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
+            ),
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
     }
 
     #[test]
@@ -696,7 +1002,7 @@ mod tests {
         };
         // ggml-tiny may legitimately find no speech in a synthetic tone, so both
         // outcomes are acceptable — but each is asserted, so neither passes vacuously.
-        match transcribe(&tone(2.0, 0.2), &opts, &mut |_| {}, &|| false) {
+        match transcribe(&speech(), &opts, &mut |_| {}, &|| false) {
             Ok(transcript) => assert_eq!(
                 transcript.backend,
                 Backend::Cpu {
@@ -704,10 +1010,7 @@ mod tests {
                 },
                 "a successful run must report the backend it actually used"
             ),
-            Err(e) => assert!(
-                matches!(e, TranscribeError::NoSpeech),
-                "the only acceptable failure for a clean tone is NoSpeech, got {e:?}"
-            ),
+            Err(e) => panic!("real speech must transcribe, got {e:?}"),
         }
     }
 
@@ -725,7 +1028,7 @@ mod tests {
         let Some(opts) = tiny_model_opts() else {
             return;
         };
-        match transcribe(&tone(2.0, 0.2), &opts, &mut |_| {}, &|| false) {
+        match transcribe(&speech(), &opts, &mut |_| {}, &|| false) {
             Ok(transcript) => match transcript.backend {
                 Backend::Cpu { threads } => assert_eq!(
                     threads, opts.threads,
@@ -736,10 +1039,7 @@ mod tests {
                     "a GPU report must carry a real device name, not an empty one"
                 ),
             },
-            Err(e) => assert!(
-                matches!(e, TranscribeError::NoSpeech),
-                "the only acceptable failure for a clean tone is NoSpeech, got {e:?}"
-            ),
+            Err(e) => panic!("real speech must transcribe, got {e:?}"),
         }
     }
 }

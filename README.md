@@ -29,7 +29,14 @@ nothing leaves your machine.
 1. Open Transcriba.
 2. Drop an audio file onto the window (or use the file picker).
 3. Pick the spoken language, or leave it on auto-detect.
-4. Wait. How long depends on whether your machine has a usable GPU:
+4. Optionally, type the names, acronyms and terms likely to come up — "Contoso,
+   SLA, CRM, QA" — into the **Vocabulário** box. Whisper tends to misspell
+   or invent proper nouns and acronyms it has not seen; a list nudges it toward
+   the right spelling. Only the first 200 words count, and the box remembers what
+   you typed for next time. The document header says when a vocabulary was used.
+   It is a nudge, not a dictionary: whisper weighs it most at the start of the
+   recording, so expect fewer corrections deep into a long meeting.
+5. Wait. How long depends on whether your machine has a usable GPU:
 
    | | Per hour of audio |
    |---|---|
@@ -53,7 +60,7 @@ nothing leaves your machine.
 
    The progress bar moves the whole time. If it sits on a percentage for a minute or two
    that's normal, not a hang. Don't kill it.
-5. When it finishes, a `.docx` and a `.pdf` appear next to the original file (e.g.
+6. When it finishes, a `.docx` and a `.pdf` appear next to the original file (e.g.
    `meeting.mp3` produces `meeting.docx` and `meeting.pdf`). Existing files are never
    overwritten — a new one gets a numbered suffix instead.
 

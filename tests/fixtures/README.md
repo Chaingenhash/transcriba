@@ -26,3 +26,14 @@ verbatim in front of it. See `decodes_adts_with_truncated_lead_frame` in
 ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2" -ar 48000 -ac 2 -c:a aac -b:a 128k -f adts /tmp/tone48s.aac
 { printf '\xff\xf9\x4c\x80\x01\x3f\xfc\x11\x90'; cat /tmp/tone48s.aac; } > tests/fixtures/tone-junk-lead-frame.aac
 ```
+
+`jfk.wav` is whisper.cpp's own sample (`samples/jfk.wav`, eleven seconds of a
+1961 US presidential address, public domain). It is the only real speech here.
+It exists because voice activity detection now runs before whisper: tones and
+noise are rejected as non-speech and never reach the decoder, so a test that
+needs whisper to actually run — cancellation mid-run, backend reporting,
+timestamp mapping — has to feed it speech.
+
+The Silero VAD model is not a fixture: it is bundled into the binary from
+`crates/core/assets/ggml-silero-v5.1.2.bin` (whisper.cpp's conversion of
+silero-vad v5.1.2, MIT) and written to the model cache at run time.

@@ -51,6 +51,7 @@ mod tests {
             title: "Reuniao de teste".to_string(),
             duration: 3510.88,
             backend: "CPU (12 threads)".to_string(),
+            vocabulary_used: false,
         }
     }
 

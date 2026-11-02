@@ -14,6 +14,7 @@ const drop = el<HTMLDivElement>("#drop");
 const controls = el<HTMLElement>("#controls");
 const pick = el<HTMLButtonElement>("#pick");
 const lang = el<HTMLSelectElement>("#lang");
+const vocab = el<HTMLTextAreaElement>("#vocab");
 const status = el<HTMLElement>("#status");
 const jobName = el<HTMLParagraphElement>("#job-name");
 const jobFacts = el<HTMLParagraphElement>("#job-facts");
@@ -42,6 +43,29 @@ for (const [code, label] of LANGUAGES) {
   lang.append(opt);
 }
 lang.value = "pt";
+
+// The vocabulary is the same from one monthly meeting to the next, so it is
+// remembered across launches. localStorage can be unavailable (private
+// webview profiles, cleared site data); the field then simply starts empty.
+const VOCAB_KEY = "transcriba.vocabulary";
+try {
+  vocab.value = localStorage.getItem(VOCAB_KEY) ?? "";
+} catch {
+  /* field starts empty */
+}
+vocab.addEventListener("input", () => {
+  try {
+    localStorage.setItem(VOCAB_KEY, vocab.value);
+  } catch {
+    /* not remembered this time */
+  }
+});
+
+/** `null` rather than `""` so the Rust side's `Option` reads as "no prompt". */
+function vocabularyOrNull(): string | null {
+  const text = vocab.value.trim();
+  return text === "" ? null : text;
+}
 
 /** Matches `reflow`'s section length, so the rows shown while waiting are the
  * headings the finished document actually gets. Changing one without the other
@@ -264,7 +288,7 @@ async function start(path: string) {
   cancelBtn.disabled = true;
 
   try {
-    const outcome = await transcribe(path, lang.value, running, (p) => {
+    const outcome = await transcribe(path, lang.value, vocabularyOrNull(), running, (p) => {
       apply(p);
       if (p.phase === "transcribing") cancelBtn.disabled = false;
     });

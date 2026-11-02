@@ -63,12 +63,19 @@ export async function onFilesDropped(handler: (paths: string[]) => void): Promis
 export async function transcribe(
   path: string,
   language: string,
+  vocabulary: string | null,
   jobId: string,
   onProgress: (p: Progress) => void,
 ): Promise<Outcome> {
   const channel = new Channel<Progress>();
   channel.onmessage = onProgress;
-  return invoke<Outcome>("transcribe_file", { path, language, jobId, progress: channel });
+  return invoke<Outcome>("transcribe_file", {
+    path,
+    language,
+    vocabulary,
+    jobId,
+    progress: channel,
+  });
 }
 
 export async function cancel(jobId: string): Promise<void> {
