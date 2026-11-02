@@ -114,8 +114,8 @@ mod tests {
         let args = Args::try_parse_from(["transcriba", "x.mp3"]).unwrap();
         assert_eq!(args.vocabulary, None);
 
-        let args = Args::try_parse_from(["transcriba", "x.mp3", "--vocabulary", "Contoso, SLA"])
-            .unwrap();
+        let args =
+            Args::try_parse_from(["transcriba", "x.mp3", "--vocabulary", "Contoso, SLA"]).unwrap();
         assert_eq!(args.vocabulary.as_deref(), Some("Contoso, SLA"));
     }
 }
