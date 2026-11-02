@@ -15,3 +15,14 @@ ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2" -c:a libopus tests/fixture
 
 `tone.opus` additionally covers the Opus path, which routes through
 `symphonia-adapter-libopus` rather than a native symphonia codec.
+
+`tone-junk-lead-frame.aac` is a regression fixture for a real phone recording:
+the tone as 48kHz stereo ADTS, with the recording's first ADTS frame — nine
+bytes, a two-byte payload that is a truncated single-channel element — copied
+verbatim in front of it. See `decodes_adts_with_truncated_lead_frame` in
+`crates/core/src/decode.rs`. Regenerate with:
+
+```bash
+ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2" -ar 48000 -ac 2 -c:a aac -b:a 128k -f adts /tmp/tone48s.aac
+{ printf '\xff\xf9\x4c\x80\x01\x3f\xfc\x11\x90'; cat /tmp/tone48s.aac; } > tests/fixtures/tone-junk-lead-frame.aac
+```

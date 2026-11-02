@@ -115,9 +115,12 @@ pub fn decode(path: &Path) -> Result<Audio, DecodeError> {
         .ok_or(DecodeError::Empty)?
         .clone();
 
-    let mut decoder = codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        .map_err(|_| DecodeError::UnsupportedCodec(codec_name(audio_params.codec)))?;
+    let make_decoder = || {
+        codecs()
+            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+            .map_err(|_| DecodeError::UnsupportedCodec(codec_name(audio_params.codec)))
+    };
+    let mut decoder = make_decoder()?;
 
     // Downmixed mono samples, averaged across channels rather than picking one.
     let mut mono = Vec::new();
@@ -195,8 +198,19 @@ which isn't supported"
             // A single malformed or truncated packet shouldn't abort the whole decode,
             // but a stream that's mostly failing packets shouldn't quietly report a
             // fraction of the audio as a complete success either (checked below).
-            Err(SymphoniaError::DecodeError(_)) => {
+            //
+            // `IoError` is included because the packet is already in memory: an I/O
+            // error here can only be the codec's bit reader running off the end of a
+            // truncated packet ("unexpected end of bitstream"), not a real read failure.
+            //
+            // The decoder is rebuilt rather than reused because symphonia's AAC decoder
+            // registers channel elements as it parses a frame and keeps them across
+            // packets; a frame that fails partway through leaves that state behind, and
+            // `reset()` does not clear it. One truncated lead frame then made every
+            // genuine frame in a 48-minute recording fail its channel-pair check.
+            Err(SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)) => {
                 failed_packets += 1;
+                decoder = make_decoder()?;
                 continue;
             }
             Err(e) => return Err(DecodeError::Decode(e.to_string())),
@@ -289,6 +303,22 @@ mod tests {
     fn decodes_m4a() {
         let audio = decode(&fixture("tone.m4a")).expect("decodes");
         assert!(!audio.samples.is_empty());
+    }
+
+    /// Regression: a real phone recording began with a 9-byte ADTS frame whose 2-byte payload
+    /// is a truncated single-channel element. symphonia's AAC decoder registers the channel
+    /// element *before* it finishes parsing the frame and keeps that state across packets, so
+    /// after the truncated frame every genuine stereo frame failed its channel-pair check and
+    /// nothing in a 48-minute file decoded. The fixture is `tone.wav` encoded as 48kHz stereo
+    /// ADTS with that exact junk frame copied in front of it.
+    #[test]
+    fn decodes_adts_with_truncated_lead_frame() {
+        let audio = decode(&fixture("tone-junk-lead-frame.aac")).expect("decodes");
+        assert!(
+            (audio.duration - 2.0).abs() < 0.2,
+            "duration was {}",
+            audio.duration
+        );
     }
 
     #[test]
