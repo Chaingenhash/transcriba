@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             bundles: appimage
             out: target/release/bundle/appimage/*.AppImage
           - os: windows-latest
@@ -49,7 +49,7 @@ jobs:
           node-version: 22
 
       - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake libclang-dev \
@@ -80,7 +80,7 @@ jobs:
 
       # NO_STRIP=1: linuxdeploy's vendored strip predates SHT_RELR, see release.yml.
       - name: Build the installer (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         working-directory: app
         env:
           NO_STRIP: "1"
