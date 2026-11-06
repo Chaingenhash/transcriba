@@ -29,14 +29,27 @@ nothing leaves your machine.
 1. Open Transcriba.
 2. Drop an audio file onto the window (or use the file picker).
 3. Pick the spoken language, or leave it on auto-detect.
-4. Optionally, type the names, acronyms and terms likely to come up — "Contoso,
+4. Pick a model. Bigger is more accurate and slower; all four are whisper models in
+   their 5-bit form, downloaded once from Hugging Face the first time you choose them.
+   Choices already on disk are marked **transferido** in the list.
+
+   | Choice | whisper model | Download |
+   |---|---|---|
+   | Rápido | `small` | 190MB |
+   | Equilibrado | `medium` | 539MB |
+   | Normal (default) | `large-v3-turbo` | 574MB |
+   | Máximo | `large-v3` | 1.1GB |
+
+   The document header names the model that ran. The selector remembers your last choice.
+5. Optionally, type the names, acronyms and terms likely to come up — "Contoso,
    SLA, CRM, QA" — into the **Vocabulário** box. Whisper tends to misspell
    or invent proper nouns and acronyms it has not seen; a list nudges it toward
    the right spelling. Only the first 200 words count, and the box remembers what
    you typed for next time. The document header says when a vocabulary was used.
    It is a nudge, not a dictionary: whisper weighs it most at the start of the
    recording, so expect fewer corrections deep into a long meeting.
-5. Wait. How long depends on whether your machine has a usable GPU:
+6. Wait. How long depends on whether your machine has a usable GPU (times below are for
+   the default model; Máximo takes roughly twice as long, Rápido a fraction):
 
    | | Per hour of audio |
    |---|---|
@@ -60,21 +73,23 @@ nothing leaves your machine.
 
    The progress bar moves the whole time. If it sits on a percentage for a minute or two
    that's normal, not a hang. Don't kill it.
-6. When it finishes, a `.docx` and a `.pdf` appear next to the original file (e.g.
+7. When it finishes, a `.docx` and a `.pdf` appear next to the original file (e.g.
    `meeting.mp3` produces `meeting.docx` and `meeting.pdf`). Existing files are never
    overwritten — a new one gets a numbered suffix instead.
 
 ### First run: the model download
 
-Transcriba does not ship with its transcription model, to keep the installer small. On
-the very first run it downloads one (`large-v3-turbo`, about **574MB**) from Hugging
-Face and caches it locally; every run after that is instant on this front.
+Transcriba does not ship with its transcription models, to keep the installer small. The
+first time you run with a given model it downloads that one (the default,
+`large-v3-turbo`, is about **574MB**) from Hugging Face and caches it locally, next to
+any others you have already fetched; every run after that is instant on this front.
 
 If your network blocks Hugging Face — common on corporate networks — that download will
 fail, and it'll happen at the worst possible time (first launch). If that happens, get a
-copy of the model file (`ggml-large-v3-turbo-q5_0.bin`) from a colleague or an internal
-file share, and point Transcriba at it with the `TRANSCRIBA_MODEL_PATH` environment
-variable instead of letting it download:
+copy of the model file (`ggml-large-v3-turbo-q5_0.bin`, or the file for whichever size
+you want from the table above) from a colleague or an internal file share, and point
+Transcriba at it with the `TRANSCRIBA_MODEL_PATH` environment variable instead of
+letting it download:
 
 ```bash
 # Linux
@@ -91,7 +106,7 @@ $env:TRANSCRIBA_MODEL_PATH = "C:\Users\you\models\ggml-large-v3-turbo-q5_0.bin"
 not `C:\Program Files`.)
 
 When this variable is set and the file passes verification, no download is attempted at
-all.
+all, and the file is used whatever the selector says.
 
 ## For developers
 
@@ -135,7 +150,8 @@ CI runners too. See `docs/superpowers/plan-2-carry-forward.md` for the full stor
 
 ### The CLI binary is not the supported artifact
 
-`crates/cli` builds a standalone `transcriba` binary, useful for local development, but
+`crates/cli` builds a standalone `transcriba` binary, useful for local development
+(`transcriba file.mp3 --lang pt --model large-v3 --vocabulary "Contoso, SLA"`), but
 it resolves its PDF fonts relative to `CARGO_MANIFEST_DIR` at compile time
 (`crates/cli/src/main.rs`). That path only exists on the machine it was built on — copy
 the binary anywhere else, or install it with `cargo install`, and PDF rendering fails

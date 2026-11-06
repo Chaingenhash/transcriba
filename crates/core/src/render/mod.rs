@@ -6,6 +6,9 @@ pub mod pdf;
 pub struct DocumentMeta {
     pub title: String,
     pub duration: f64,
+    /// Which whisper model produced the text, by its [`crate::model_store::Model::id`].
+    /// Named in the header because accuracy differs a lot between sizes.
+    pub model: String,
     pub backend: String,
     /// Whether the user supplied a vocabulary prompt. Named in the header so a
     /// reviewer knows the names and acronyms were nudged, not recognised cold.
@@ -32,9 +35,10 @@ impl std::error::Error for RenderError {}
 /// Shared disclaimer. Machine output is never presented as verified.
 pub fn subtitle(meta: &DocumentMeta) -> String {
     format!(
-        "Duração {} · transcrição automática ({}{}) · texto não revisto — \
+        "Duração {} · transcrição automática (modelo {}, {}{}) · texto não revisto — \
 verificar nomes, valores e votações contra o áudio original.",
         crate::reflow::format_timestamp(meta.duration),
+        meta.model,
         meta.backend,
         if meta.vocabulary_used {
             ", com vocabulário fornecido"
@@ -52,9 +56,16 @@ mod tests {
         DocumentMeta {
             title: "t".into(),
             duration: 61.0,
+            model: "large-v3".into(),
             backend: "CPU (2 threads)".into(),
             vocabulary_used,
         }
+    }
+
+    #[test]
+    fn subtitle_names_the_model_before_the_backend() {
+        let s = subtitle(&meta(false));
+        assert!(s.contains("(modelo large-v3, CPU (2 threads))"), "{s}");
     }
 
     #[test]

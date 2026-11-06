@@ -11,6 +11,14 @@ export type Progress =
   | { phase: "transcribing"; pct: number }
   | { phase: "rendering" };
 
+/** One row of the model selector, from `list_models` in `commands.rs`. */
+export interface ModelInfo {
+  id: string;
+  bytes: number;
+  /** Already downloaded: choosing it starts at once instead of fetching first. */
+  cached: boolean;
+}
+
 export interface Outcome {
   docx: string;
   pdf: string;
@@ -60,9 +68,14 @@ export async function onFilesDropped(handler: (paths: string[]) => void): Promis
   });
 }
 
+export async function listModels(): Promise<ModelInfo[]> {
+  return invoke<ModelInfo[]>("list_models");
+}
+
 export async function transcribe(
   path: string,
   language: string,
+  model: string,
   vocabulary: string | null,
   jobId: string,
   onProgress: (p: Progress) => void,
@@ -72,6 +85,7 @@ export async function transcribe(
   return invoke<Outcome>("transcribe_file", {
     path,
     language,
+    model,
     vocabulary,
     jobId,
     progress: channel,

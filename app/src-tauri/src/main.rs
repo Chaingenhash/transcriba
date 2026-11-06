@@ -10,7 +10,8 @@ fn main() {
         .manage(jobs::Jobs::default())
         .invoke_handler(tauri::generate_handler![
             commands::transcribe_file,
-            commands::cancel_job
+            commands::cancel_job,
+            commands::list_models
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Transcriba app");

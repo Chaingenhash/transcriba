@@ -1,4 +1,4 @@
-//! The single command the frontend calls. All pipeline logic lives in
+//! The commands the frontend calls. All pipeline logic lives in
 //! `transcriba-core`; this file only adapts it to Tauri's IPC.
 
 use crate::jobs::Jobs;
@@ -37,6 +37,39 @@ pub enum Progress {
         pct: u8,
     },
     Rendering,
+}
+
+/// One row of the model selector. Labels are the frontend's business (they are
+/// Portuguese UI copy); the backend only says what exists, how big it is, and
+/// whether choosing it will start at once or download first.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: &'static str,
+    pub bytes: u64,
+    pub cached: bool,
+}
+
+pub fn model_infos(cached: &[model_store::Model]) -> Vec<ModelInfo> {
+    model_store::Model::ALL
+        .iter()
+        .map(|m| ModelInfo {
+            id: m.id(),
+            bytes: m.bytes(),
+            cached: cached.contains(m),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn list_models() -> Result<Vec<ModelInfo>, CommandError> {
+    let cached = model_store::cached_models().map_err(|e| CommandError::failed(e.to_string()))?;
+    Ok(model_infos(&cached))
+}
+
+fn parse_model(id: &str) -> Result<model_store::Model, CommandError> {
+    model_store::Model::from_id(id)
+        .ok_or_else(|| CommandError::failed(format!("unknown speech model '{id}'")))
 }
 
 #[derive(Serialize)]
@@ -128,43 +161,59 @@ fn font_dir(app: &AppHandle) -> Result<PathBuf, String> {
 // on it, including those unrelated async commands. `spawn_blocking` moves
 // the call onto tokio's separate, growable blocking-thread pool, keeping
 // every async worker free for other IPC.
+// Every parameter is one field of the IPC payload `api.ts` sends; folding them
+// into a struct would only move the same list into a nested object.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn transcribe_file(
     app: AppHandle,
     jobs: State<'_, Jobs>,
     path: String,
     language: String,
+    model: String,
     vocabulary: Option<String>,
     job_id: String,
     progress: Channel<Progress>,
 ) -> Result<Outcome, CommandError> {
+    let request = Request {
+        path,
+        language,
+        model: parse_model(&model)?,
+        vocabulary,
+    };
     let cancel = jobs.flag(&job_id);
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        run(&app, &path, &language, vocabulary, &cancel, &progress)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(CommandError::failed(format!(
-            "the transcription task panicked: {e}"
-        )))
-    });
+    let result =
+        tauri::async_runtime::spawn_blocking(move || run(&app, &request, &cancel, &progress))
+            .await
+            .unwrap_or_else(|e| {
+                Err(CommandError::failed(format!(
+                    "the transcription task panicked: {e}"
+                )))
+            });
     jobs.finish(&job_id);
     result
 }
 
+/// What the user asked for, as `run` needs it.
+struct Request {
+    path: String,
+    language: String,
+    model: model_store::Model,
+    vocabulary: Option<String>,
+}
+
 fn run(
     app: &AppHandle,
-    path: &str,
-    language: &str,
-    vocabulary: Option<String>,
+    request: &Request,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: &Channel<Progress>,
 ) -> Result<Outcome, CommandError> {
     use std::sync::atomic::Ordering;
-    let input = Path::new(path);
+    let input = Path::new(&request.path);
+    let model = request.model;
 
     let mut last = u8::MAX;
-    let model_path = model_store::ensure_available(&mut |done, total| {
+    let model_path = model_store::ensure_available(model, &mut |done, total| {
         let pct = total.map_or(0, |t| (done * 100 / t.max(1)).min(100) as u8);
         if pct != last {
             last = pct;
@@ -177,7 +226,7 @@ fn run(
     // library code whose signatures this fix does not change (see Plan 3 for
     // threading a cancellation callback into them). Checking the flag at each phase
     // boundary is the minimum viable fix: on first run the Cancel button spends the
-    // entire 574MB download and decode doing nothing otherwise, which is worse than
+    // entire model download and decode doing nothing otherwise, which is worse than
     // an unresponsive button — it's a button that looks like it works but doesn't.
     if cancel.load(Ordering::Relaxed) {
         return Err(CommandError::cancelled());
@@ -195,12 +244,12 @@ fn run(
     });
 
     let opts = transcribe::Options {
-        language: language.to_string(),
+        language: request.language.clone(),
         threads: transcribe::default_threads(),
         model_path,
         vad_model_path: model_store::vad_model_path()
             .map_err(|e| CommandError::failed(e.to_string()))?,
-        vocabulary,
+        vocabulary: request.vocabulary.clone(),
     };
     let mut last_pct = i32::MIN;
     let transcript = transcribe::transcribe(
@@ -225,6 +274,7 @@ fn run(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default(),
         duration: audio.duration,
+        model: model.id().to_string(),
         backend: transcript.backend.to_string(),
         vocabulary_used: opts
             .vocabulary
@@ -293,6 +343,28 @@ mod tests {
             serde_json::to_value(Progress::Preparing { pct: 42 }).unwrap(),
             json!({ "phase": "preparing", "pct": 42 }),
         );
+    }
+
+    #[test]
+    fn model_info_lists_every_model_with_its_size_and_cached_flag() {
+        let infos = model_infos(&[model_store::Model::Small]);
+        assert_eq!(infos.len(), model_store::Model::ALL.len());
+        assert_eq!(
+            serde_json::to_value(&infos[0]).unwrap(),
+            json!({ "id": "small", "bytes": 190_085_487u64, "cached": true }),
+        );
+        assert_eq!(
+            serde_json::to_value(&infos[2]).unwrap(),
+            json!({ "id": "large-v3-turbo", "bytes": 574_041_195u64, "cached": false }),
+        );
+    }
+
+    #[test]
+    fn an_unknown_model_id_is_a_failed_error_not_a_panic() {
+        let err = parse_model("huge").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Failed);
+        assert!(err.message.contains("huge"), "{}", err.message);
+        assert_eq!(parse_model("medium").unwrap(), model_store::Model::Medium);
     }
 
     #[test]

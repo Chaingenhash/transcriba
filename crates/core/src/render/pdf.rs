@@ -64,6 +64,7 @@ mod tests {
         DocumentMeta {
             title: "Reuniao de teste".to_string(),
             duration: 3510.88,
+            model: "large-v3-turbo".to_string(),
             backend: "CPU (12 threads)".to_string(),
             vocabulary_used: false,
         }

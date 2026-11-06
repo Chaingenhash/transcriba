@@ -20,6 +20,17 @@ struct Args {
     /// (for example "Contoso, SLA, CRM"). Only the first 200 words are used.
     #[arg(long)]
     vocabulary: Option<String>,
+    /// Speech model: small (fastest), medium, large-v3-turbo or large-v3
+    /// (most accurate). Downloaded once on first use.
+    #[arg(long, default_value = model_store::Model::DEFAULT.id(), value_parser = parse_model)]
+    model: model_store::Model,
+}
+
+fn parse_model(id: &str) -> Result<model_store::Model, String> {
+    model_store::Model::from_id(id).ok_or_else(|| {
+        let ids: Vec<&str> = model_store::Model::ALL.iter().map(|m| m.id()).collect();
+        format!("unknown model '{id}'; expected one of {}", ids.join(", "))
+    })
 }
 
 fn main() {
@@ -32,9 +43,9 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    eprintln!("Preparing the speech model...");
+    eprintln!("Preparing the {} speech model...", args.model.id());
     let mut last = u64::MAX;
-    let model_path = model_store::ensure_available(&mut |done, total| {
+    let model_path = model_store::ensure_available(args.model, &mut |done, total| {
         let pct = total.map(|t| done * 100 / t.max(1)).unwrap_or(0);
         if pct != last {
             last = pct;
@@ -82,6 +93,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let meta = render::DocumentMeta {
         title,
         duration: audio.duration,
+        model: args.model.id().to_string(),
         backend: transcript.backend.to_string(),
         vocabulary_used: opts
             .vocabulary
@@ -117,5 +129,16 @@ mod tests {
         let args =
             Args::try_parse_from(["transcriba", "x.mp3", "--vocabulary", "Contoso, SLA"]).unwrap();
         assert_eq!(args.vocabulary.as_deref(), Some("Contoso, SLA"));
+    }
+
+    #[test]
+    fn model_flag_defaults_to_large_v3_turbo_and_accepts_any_table_id() {
+        let args = Args::try_parse_from(["transcriba", "x.mp3"]).unwrap();
+        assert_eq!(args.model, model_store::Model::LargeV3Turbo);
+
+        let args = Args::try_parse_from(["transcriba", "x.mp3", "--model", "small"]).unwrap();
+        assert_eq!(args.model, model_store::Model::Small);
+
+        assert!(Args::try_parse_from(["transcriba", "x.mp3", "--model", "huge"]).is_err());
     }
 }

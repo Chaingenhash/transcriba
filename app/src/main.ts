@@ -1,10 +1,12 @@
 import {
   cancel,
+  listModels,
   looksLikeAudio,
   onFilesDropped,
   pickFile,
   transcribe,
   type CommandError,
+  type ModelInfo,
   type Outcome,
   type Progress,
 } from "./api";
@@ -14,6 +16,7 @@ const drop = el<HTMLDivElement>("#drop");
 const controls = el<HTMLElement>("#controls");
 const pick = el<HTMLButtonElement>("#pick");
 const lang = el<HTMLSelectElement>("#lang");
+const model = el<HTMLSelectElement>("#model");
 const vocab = el<HTMLTextAreaElement>("#vocab");
 const status = el<HTMLElement>("#status");
 const jobName = el<HTMLParagraphElement>("#job-name");
@@ -43,6 +46,73 @@ for (const [code, label] of LANGUAGES) {
   lang.append(opt);
 }
 lang.value = "pt";
+
+// Ids are whisper's own names (see `Model::id` in model_store.rs); the labels
+// describe the trade-off in the user's terms. Order is fastest to best.
+const MODELS: [string, string][] = [
+  ["small", "Rápido"],
+  ["medium", "Equilibrado"],
+  ["large-v3-turbo", "Normal"],
+  ["large-v3", "Máximo"],
+];
+const DEFAULT_MODEL = "large-v3-turbo";
+const MODEL_KEY = "transcriba.model";
+
+let modelInfos: ModelInfo[] = [];
+
+function sizeLabel(bytes: number): string {
+  const mb = bytes / 1_000_000;
+  return mb >= 1000 ? `${(mb / 1000).toFixed(1).replace(".", ",")} GB` : `${Math.round(mb)} MB`;
+}
+
+function modelLabel(id: string): string {
+  return MODELS.find(([code]) => code === id)?.[1] ?? id;
+}
+
+function modelBytes(id: string): number {
+  return modelInfos.find((m) => m.id === id)?.bytes ?? 0;
+}
+
+/** Rebuilds the selector so already-downloaded models are marked as such.
+ * Called at launch and after every job, since a job may have just fetched one. */
+async function refreshModels() {
+  let remembered = DEFAULT_MODEL;
+  try {
+    remembered = localStorage.getItem(MODEL_KEY) ?? DEFAULT_MODEL;
+  } catch {
+    /* default */
+  }
+  const current = model.value || remembered;
+
+  try {
+    modelInfos = await listModels();
+  } catch {
+    modelInfos = [];
+  }
+
+  model.replaceChildren();
+  for (const [id, label] of MODELS) {
+    const info = modelInfos.find((m) => m.id === id);
+    const opt = document.createElement("option");
+    opt.value = id;
+    let text = label;
+    if (info) text += ` · ${sizeLabel(info.bytes)}`;
+    if (info?.cached) text += " · transferido";
+    opt.textContent = text;
+    model.append(opt);
+  }
+  model.value = MODELS.some(([id]) => id === current) ? current : DEFAULT_MODEL;
+}
+
+model.addEventListener("change", () => {
+  try {
+    localStorage.setItem(MODEL_KEY, model.value);
+  } catch {
+    /* not remembered this time */
+  }
+});
+
+await refreshModels();
 
 // The vocabulary is the same from one monthly meeting to the next, so it is
 // remembered across launches. localStorage can be unavailable (private
@@ -152,10 +222,10 @@ function updateEta(pct: number) {
 function apply(p: Progress) {
   switch (p.phase) {
     case "preparing":
-      phase.textContent = "A preparar o modelo de voz, só desta vez";
+      phase.textContent = `A transferir o modelo ${modelLabel(model.value)}, só desta vez`;
       prep.hidden = false;
       prepFill.style.width = `${p.pct}%`;
-      eta.textContent = `${p.pct}% de 574 MB`;
+      eta.textContent = `${p.pct}% de ${sizeLabel(modelBytes(model.value))}`;
       break;
     case "decoding":
       phase.textContent = "A ler a gravação";
@@ -185,7 +255,7 @@ function apply(p: Progress) {
 function factsLine(durationSecs: number): string {
   const mins = Math.max(1, Math.round(durationSecs / 60));
   const label = LANGUAGES.find(([code]) => code === lang.value)?.[1] ?? lang.value;
-  return `${mins} min · ${label}`;
+  return `${mins} min · ${label} · ${modelLabel(model.value)}`;
 }
 
 function basename(path: string): string {
@@ -258,7 +328,8 @@ function setIdleControlsVisible(visible: boolean) {
 
 function resetJobView(path: string) {
   jobName.textContent = basename(path);
-  jobFacts.textContent = LANGUAGES.find(([c]) => c === lang.value)?.[1] ?? lang.value;
+  const language = LANGUAGES.find(([c]) => c === lang.value)?.[1] ?? lang.value;
+  jobFacts.textContent = `${language} · ${modelLabel(model.value)}`;
   spine.replaceChildren();
   spine.hidden = true;
   prep.hidden = true;
@@ -288,7 +359,7 @@ async function start(path: string) {
   cancelBtn.disabled = true;
 
   try {
-    const outcome = await transcribe(path, lang.value, vocabularyOrNull(), running, (p) => {
+    const outcome = await transcribe(path, lang.value, model.value, vocabularyOrNull(), running, (p) => {
       apply(p);
       if (p.phase === "transcribing") cancelBtn.disabled = false;
     });
@@ -303,6 +374,8 @@ async function start(path: string) {
     running = null;
     setIdleControlsVisible(true);
     cancelBtn.disabled = true;
+    // A first run with a new model has just downloaded it: mark it so.
+    await refreshModels();
   }
 }
 
