@@ -408,9 +408,114 @@ fn speech_spans(opts: &Options, samples: &[f32]) -> Result<Vec<(f64, f64)>, Tran
         .collect())
 }
 
+/// Seconds of speech per whisper call. The recording is transcribed in
+/// chunks, each a fresh call, because whisper.cpp feeds every 30-second
+/// window the text of the window before it and nothing short of a new call
+/// clears that history (`no_context` only acts at the start of a call). When
+/// a window degenerates into a repeated phrase, the next window is prompted
+/// with the loop and repeats it, and so on to the end of the audio — observed
+/// with large-v3 on a 40-minute meeting: one phrase from 24:43 to 40:00. A
+/// chunk boundary is the only place the loop can die. Five minutes keeps the
+/// damage bounded while leaving whisper plenty of context within a chunk; it
+/// also re-applies the vocabulary prompt at every chunk start, where it has
+/// the most effect.
+pub const CHUNK_SECS: f64 = 300.0;
+
+/// Groups consecutive speech spans into chunks of at most `max_secs` of
+/// speech. A span is never split, so a single span longer than the limit
+/// forms a chunk of its own; order is preserved.
+pub fn chunk_spans(spans: &[(f64, f64)], max_secs: f64) -> Vec<Vec<(f64, f64)>> {
+    let mut chunks: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+    let mut current_len = 0.0;
+    for &(start, end) in spans {
+        let len = (end - start).max(0.0);
+        if !current.is_empty() && current_len + len > max_secs {
+            chunks.push(std::mem::take(&mut current));
+            current_len = 0.0;
+        }
+        current.push((start, end));
+        current_len += len;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 pub fn transcribe(
     audio: &Audio,
     opts: &Options,
+    on_progress: &mut dyn FnMut(i32),
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Transcript, TranscribeError> {
+    transcribe_chunked(audio, opts, CHUNK_SECS, on_progress, should_cancel)
+}
+
+/// Deliberately NOT `set_abort_callback_safe`: whisper-rs 0.16.0 has a
+/// type-erasure bug there. It instantiates its generic trampoline as
+/// `trampoline::<F>` — the caller's own closure type — over data that was
+/// actually boxed as `Box<dyn FnMut() -> bool>` (whisper_params.rs:645).
+/// Contrast with `set_progress_callback_safe` just above it in the same
+/// file, which correctly hardcodes `trampoline::<Box<dyn FnMut(i32)>>`
+/// (whisper_params.rs:597) to match what it actually stores. In practice
+/// this means the abort callback silently never fires: verified
+/// empirically that a run taking 1.29s to finish still returned `Ok(())`
+/// from `full()`, despite `cancel_flag` having already been `true` for
+/// the entire 1.29s (set at the 48-microsecond mark). Using the raw,
+/// unsafe callback API instead sidesteps the bug entirely: there is no
+/// closure to type-erase, just a raw pointer to our own `AtomicBool`,
+/// read back as the exact same type on both ends.
+unsafe extern "C" fn abort_if_cancelled(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: `user_data` is set from `Arc::as_ptr` on a `cancel_flag` that
+    // `transcribe_chunked` holds alive for the entire `thread::scope` block,
+    // which is the only place this callback can be invoked (synchronously,
+    // on the worker thread, inside `state.full`).
+    #[cfg(test)]
+    ABORT_CALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+    unsafe { &*(user_data as *const AtomicBool) }.load(Ordering::Relaxed)
+}
+
+/// The decode parameters for one chunk. Built afresh per call because
+/// `FullParams` owns its callbacks and cannot be cloned.
+fn chunk_params<'a>(opts: &'a Options, prompt: Option<&'a str>) -> FullParams<'a, 'a> {
+    // Beam search over greedy: fewer hallucinated words and steadier proper
+    // nouns, for roughly 1.5x the decode time on a GPU. `patience` is unused by
+    // whisper.cpp; -1.0 is its documented default.
+    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+        beam_size: 5,
+        patience: -1.0,
+    });
+    params.set_n_threads(opts.threads as i32);
+    params.set_language(Some(&opts.language));
+    // The vocabulary enters as whisper's initial prompt. whisper.cpp keeps it
+    // in the rolling context, so it steers the first windows of each chunk
+    // strongly and fades as transcribed text takes its place. Chunking (see
+    // `CHUNK_SECS`) is what brings it back every few minutes;
+    // `carry_initial_prompt` would pin it, but whisper-rs 0.16 does not
+    // expose that field, and a measured trial with a patched whisper-rs
+    // gained only a handful of spellings on a 48-minute file while
+    // fragmenting the segments more.
+    if let Some(prompt) = prompt {
+        params.set_initial_prompt(prompt);
+    }
+    params.set_print_progress(false);
+    params.set_print_special(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    // whisper.cpp defaults this to false. Without it, silence and music beds
+    // reliably get hallucinated as bracketed captions like "[Music]" — the
+    // model's own no_speech_probability does not catch this (observed as low
+    // as 0.00002 on pure digital silence with ggml-tiny) — which would make
+    // TranscribeError::NoSpeech unreachable for genuinely silent input.
+    params.set_suppress_nst(true);
+    params
+}
+
+fn transcribe_chunked(
+    audio: &Audio,
+    opts: &Options,
+    chunk_secs: f64,
     on_progress: &mut dyn FnMut(i32),
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Transcript, TranscribeError> {
@@ -461,101 +566,102 @@ pub fn transcribe(
     // model. whisper does not report "nothing here" for room noise: it
     // invents text for it, with a repetitive bent — a meeting's first four
     // minutes of people joining came out as "Obrigado." forty times per
-    // window. `no_context` below does not help, because that loop is inside
-    // one window, not carried between them. Only the speech is decoded; the
-    // cue timestamps are mapped back onto the original afterwards.
+    // window. Only the speech is decoded; the cue timestamps are mapped back
+    // onto the original afterwards.
     let spans = speech_spans(opts, &audio.samples)?;
     if spans.is_empty() {
         return Err(TranscribeError::NoSpeech);
     }
-    let (speech, span_table) = keep_speech(&audio.samples, &spans);
+    let chunks = chunk_spans(&spans, chunk_secs);
+    let total_speech: f64 = spans
+        .iter()
+        .map(|(s, e)| e - s)
+        .sum::<f64>()
+        .max(f64::EPSILON);
+    let prompt = opts.vocabulary.as_deref().and_then(vocabulary_prompt);
 
-    // Beam search over greedy: fewer hallucinated words and steadier proper
-    // nouns, for roughly 1.5x the decode time on a GPU. `patience` is unused by
-    // whisper.cpp; -1.0 is its documented default.
-    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-        beam_size: 5,
-        patience: -1.0,
-    });
-    params.set_n_threads(opts.threads as i32);
-    params.set_language(Some(&opts.language));
-    // `no_context` is deliberately left at whisper.cpp's default: in this
-    // version it only clears the text history at the start of a `whisper_full`
-    // call, and the rolling context between windows is kept either way, so
-    // toggling it changes nothing (verified: byte-identical output on a
-    // 48-minute file). The hallucination loop it is often recommended for is
-    // handled by VAD above, which is what actually fixed it.
-    //
-    // The vocabulary enters as whisper's initial prompt. whisper.cpp keeps it
-    // in the rolling context, so it steers the first windows strongly and
-    // fades as transcribed text takes its place; `carry_initial_prompt`
-    // would pin it, but whisper-rs 0.16 does not expose that field, and a
-    // measured trial with a patched whisper-rs gained only a handful of
-    // spellings on a 48-minute file while fragmenting the segments more.
-    if let Some(prompt) = opts.vocabulary.as_deref().and_then(vocabulary_prompt) {
-        params.set_initial_prompt(&prompt);
-    }
-    params.set_print_progress(false);
-    params.set_print_special(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    // whisper.cpp defaults this to false. Without it, silence and music beds
-    // reliably get hallucinated as bracketed captions like "[Music]" — the
-    // model's own no_speech_probability does not catch this (observed as low
-    // as 0.00002 on pure digital silence with ggml-tiny) — which would make
-    // TranscribeError::NoSpeech unreachable for genuinely silent input.
-    params.set_suppress_nst(true);
-
-    // `set_progress_callback_safe`/`set_abort_callback_safe` require `'static`
-    // closures, but `on_progress`/`should_cancel` are borrowed trait objects
-    // scoped to this call. Bridge the gap with `Arc`s the whisper-side
-    // callbacks only read/write, while a polling loop on this thread — which
-    // still owns the original references — relays their state across. This
-    // is also the shape a future GUI needs anyway, since progress there must
-    // cross a thread boundary to reach a webview.
+    // `set_progress_callback_safe` requires a `'static` closure, but
+    // `on_progress`/`should_cancel` are borrowed trait objects scoped to this
+    // call. Bridge the gap with `Arc`s the whisper-side callbacks only
+    // read/write, while a polling loop on this thread — which still owns the
+    // original references — relays their state across. This is also the
+    // shape the GUI needs, since progress there must cross a thread boundary
+    // to reach a webview.
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let progress_value = Arc::new(AtomicI32::new(0));
 
-    // Deliberately NOT `set_abort_callback_safe`: whisper-rs 0.16.0 has a
-    // type-erasure bug there. It instantiates its generic trampoline as
-    // `trampoline::<F>` — the caller's own closure type — over data that was
-    // actually boxed as `Box<dyn FnMut() -> bool>` (whisper_params.rs:645).
-    // Contrast with `set_progress_callback_safe` just above it in the same
-    // file, which correctly hardcodes `trampoline::<Box<dyn FnMut(i32)>>`
-    // (whisper_params.rs:597) to match what it actually stores. In practice
-    // this means the abort callback silently never fires: verified
-    // empirically that a run taking 1.29s to finish still returned `Ok(())`
-    // from `full()`, despite `cancel_flag` having already been `true` for
-    // the entire 1.29s (set at the 48-microsecond mark). Using the raw,
-    // unsafe callback API instead sidesteps the bug entirely: there is no
-    // closure to type-erase, just a raw pointer to our own `AtomicBool`,
-    // read back as the exact same type on both ends.
-    unsafe extern "C" fn abort_if_cancelled(user_data: *mut std::ffi::c_void) -> bool {
-        // SAFETY: `user_data` is set immediately below from `Arc::as_ptr` on
-        // `cancel_flag`, which is held alive on this function's stack for
-        // the entire duration of the `thread::scope` block below, which is
-        // the only place this callback can be invoked (synchronously, on
-        // the worker thread, inside `state.full`).
-        #[cfg(test)]
-        ABORT_CALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
-        unsafe { &*(user_data as *const AtomicBool) }.load(Ordering::Relaxed)
-    }
-    // SAFETY: `abort_if_cancelled` matches `WhisperAbortCallback`'s
-    // signature exactly, and the user data pointer it receives is read back
-    // as the same `AtomicBool` type it was cast from.
-    unsafe {
-        params.set_abort_callback(Some(abort_if_cancelled));
-        params.set_abort_callback_user_data(Arc::as_ptr(&cancel_flag) as *mut std::ffi::c_void);
-    }
-    {
-        let progress_value = Arc::clone(&progress_value);
-        params.set_progress_callback_safe(move |p: i32| {
-            progress_value.store(p, Ordering::Relaxed);
-        });
-    }
+    let run_result: Result<Vec<Cue>, TranscribeError> = std::thread::scope(|scope| {
+        let state = &mut state;
+        let cancel_flag_w = Arc::clone(&cancel_flag);
+        let progress_w = Arc::clone(&progress_value);
+        let prompt = prompt.as_deref();
+        let handle = scope.spawn(move || -> Result<Vec<Cue>, TranscribeError> {
+            let mut cues = Vec::new();
+            let mut done_secs = 0.0;
+            // No cancellation check between chunks: whisper's abort callback
+            // fires within the first encode of the next `full` call, which
+            // keeps one code path for "cancelled" (see the check on
+            // `cancel_flag` after the scope) instead of two.
+            for chunk in &chunks {
+                let (speech, span_table) = keep_speech(&audio.samples, chunk);
+                let chunk_len: f64 = chunk.iter().map(|(s, e)| e - s).sum();
 
-    let run_result: Result<(), TranscribeError> = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| state.full(params, &speech));
+                let mut params = chunk_params(opts, prompt);
+                // SAFETY: `abort_if_cancelled` matches `WhisperAbortCallback`'s
+                // signature exactly, and the user data pointer it receives is
+                // read back as the same `AtomicBool` type it was cast from;
+                // `cancel_flag_w` outlives every `state.full` call in this loop.
+                unsafe {
+                    params.set_abort_callback(Some(abort_if_cancelled));
+                    params.set_abort_callback_user_data(
+                        Arc::as_ptr(&cancel_flag_w) as *mut std::ffi::c_void
+                    );
+                }
+                {
+                    // whisper reports 0-100 for this call; scale it into the
+                    // whole recording so the bar never jumps back at a chunk
+                    // boundary.
+                    let progress_w = Arc::clone(&progress_w);
+                    params.set_progress_callback_safe(move |p: i32| {
+                        let secs = done_secs + chunk_len * f64::from(p.clamp(0, 100)) / 100.0;
+                        let overall = (secs / total_speech * 100.0).round() as i32;
+                        progress_w.fetch_max(overall.min(100), Ordering::Relaxed);
+                    });
+                }
+
+                state
+                    .full(params, &speech)
+                    .map_err(|e| TranscribeError::Run(e.to_string()))?;
+
+                for segment in state.as_iter() {
+                    let text = segment
+                        .to_str_lossy()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    // whisper reports segment timestamps in centiseconds
+                    // (hundredths of a second), measured on the speech-only
+                    // audio it was given for this chunk.
+                    cues.push(Cue {
+                        start: to_original_time(
+                            segment.start_timestamp() as f64 / 100.0,
+                            &span_table,
+                        ),
+                        end: to_original_time(segment.end_timestamp() as f64 / 100.0, &span_table),
+                        text,
+                    });
+                }
+
+                done_secs += chunk_len;
+                let overall = (done_secs / total_speech * 100.0).round() as i32;
+                progress_w.fetch_max(overall.min(100), Ordering::Relaxed);
+            }
+            progress_w.store(100, Ordering::Relaxed);
+            Ok(cues)
+        });
 
         let mut last_reported = -1;
         while !handle.is_finished() {
@@ -576,7 +682,7 @@ pub fn transcribe(
         }
 
         match handle.join() {
-            Ok(full_result) => full_result.map_err(|e| TranscribeError::Run(e.to_string())),
+            Ok(result) => result,
             // A panic across the FFI boundary (OOM, a malformed model, etc.)
             // must not take down the caller's thread; surface it as a typed
             // error instead.
@@ -596,26 +702,7 @@ pub fn transcribe(
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(TranscribeError::Cancelled);
     }
-    run_result?;
-
-    let mut cues = Vec::new();
-    for segment in state.as_iter() {
-        let text = segment
-            .to_str_lossy()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            continue;
-        }
-        // whisper reports segment timestamps in centiseconds (hundredths of a
-        // second), measured on the speech-only audio it was given.
-        cues.push(Cue {
-            start: to_original_time(segment.start_timestamp() as f64 / 100.0, &span_table),
-            end: to_original_time(segment.end_timestamp() as f64 / 100.0, &span_table),
-            text,
-        });
-    }
+    let cues = run_result?;
 
     if cues.is_empty() {
         return Err(TranscribeError::NoSpeech);
@@ -937,6 +1024,102 @@ timestamps were not mapped back through the VAD spans",
             .collect::<Vec<_>>()
             .join(" ");
         assert!(text.contains("country"), "unexpected transcript: {text}");
+    }
+
+    #[test]
+    fn chunk_spans_groups_consecutive_spans_up_to_the_limit() {
+        let spans = [(0.0, 100.0), (110.0, 210.0), (220.0, 320.0), (330.0, 430.0)];
+        assert_eq!(
+            chunk_spans(&spans, 250.0),
+            vec![
+                vec![(0.0, 100.0), (110.0, 210.0)],
+                vec![(220.0, 320.0), (330.0, 430.0)],
+            ]
+        );
+    }
+
+    #[test]
+    fn chunk_spans_never_splits_a_span_and_keeps_an_oversized_one_alone() {
+        let spans = [(0.0, 400.0), (410.0, 420.0)];
+        assert_eq!(
+            chunk_spans(&spans, 300.0),
+            vec![vec![(0.0, 400.0)], vec![(410.0, 420.0)]]
+        );
+    }
+
+    #[test]
+    fn chunk_spans_of_nothing_is_empty() {
+        assert!(chunk_spans(&[], 300.0).is_empty());
+    }
+
+    /// The JFK clip twice with a pause between, so a small chunk limit forces
+    /// more than one whisper call and the second copy lands in a later chunk.
+    fn speech_twice() -> Audio {
+        let mut audio = speech();
+        let voice = speech();
+        audio.samples.extend(std::iter::repeat_n(
+            0.0,
+            (2.0 * crate::decode::TARGET_RATE as f64) as usize,
+        ));
+        audio.samples.extend_from_slice(&voice.samples);
+        audio.duration = audio.samples.len() as f64 / crate::decode::TARGET_RATE as f64;
+        audio
+    }
+
+    #[test]
+    fn transcribing_in_chunks_keeps_every_cue_in_original_order() {
+        let Some(opts) = tiny_model_opts() else {
+            return;
+        };
+        let opts = Options {
+            language: "en".into(),
+            ..opts
+        };
+        let audio = speech_twice();
+        let transcript = transcribe_chunked(&audio, &opts, 3.0, &mut |_| {}, &|| false).unwrap();
+        let starts: Vec<f64> = transcript.cues.iter().map(|c| c.start).collect();
+        assert!(
+            starts.windows(2).all(|w| w[0] <= w[1]),
+            "cues out of order: {starts:?}"
+        );
+        let first_copy_ends = speech().duration;
+        assert!(
+            starts.last().copied().unwrap_or(0.0) > first_copy_ends,
+            "no cue from the second copy of the speech (last start {:?}, first copy ends at {first_copy_ends:.1})",
+            starts.last()
+        );
+        let text: String = transcript
+            .cues
+            .iter()
+            .map(|c| c.text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("country"), "unexpected transcript: {text}");
+    }
+
+    #[test]
+    fn progress_rises_monotonically_across_chunks_and_reaches_one_hundred() {
+        let Some(opts) = tiny_model_opts() else {
+            return;
+        };
+        let opts = Options {
+            language: "en".into(),
+            ..opts
+        };
+        let mut seen = Vec::new();
+        transcribe_chunked(&speech_twice(), &opts, 3.0, &mut |p| seen.push(p), &|| {
+            false
+        })
+        .unwrap();
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "progress went backwards: {seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&100),
+            "progress never reached 100: {seen:?}"
+        );
     }
 
     #[test]

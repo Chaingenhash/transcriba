@@ -41,6 +41,13 @@ nothing leaves your machine.
    | Máximo | `large-v3` | 1.1GB |
 
    The document header names the model that ran. The selector remembers your last choice.
+
+   Whatever the model, the recording is transcribed in chunks of about five minutes of
+   speech, each a fresh whisper call. whisper feeds every 30-second window the text of
+   the one before it, so once a window degenerates into a repeated phrase the loop
+   feeds itself to the end of the file (seen with `large-v3`: one sentence from 24:43 to
+   40:00). A chunk boundary is where such a loop dies, and the vocabulary is re-applied
+   there too.
 5. Optionally, type the names, acronyms and terms likely to come up — "Contoso,
    SLA, CRM, QA" — into the **Vocabulário** box. Whisper tends to misspell
    or invent proper nouns and acronyms it has not seen; a list nudges it toward
